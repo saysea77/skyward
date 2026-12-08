@@ -147,8 +147,14 @@ impl Panel {
                     let time = e.as_ref().time;
                     let at = time.tv_sec as u64 * 1000 + time.tv_usec as u64 / 1000;
                     let span = |r: (i32, i32)| (r.1 - r.0).max(1) as f32;
-                    let x = (self.raw.0 - self.x_range.0) as f32 / span(self.x_range) * w;
-                    let y = (self.raw.1 - self.y_range.0) as f32 / span(self.y_range) * h;
+                    let mut nx = (self.raw.0 - self.x_range.0) as f32 / span(self.x_range);
+                    let mut ny = (self.raw.1 - self.y_range.0) as f32 / span(self.y_range);
+                    if w > h && span(self.x_range) < span(self.y_range) {
+                        std::mem::swap(&mut nx, &mut ny);
+                        ny = 1.0 - ny;
+                    }
+                    let x = nx * w;
+                    let y = ny * h;
                     match (self.was_down, self.down) {
                         (false, true) => out.push(Event::Touch(Touch::Down(x, y), at)),
                         (true, true) if self.moved => out.push(Event::Touch(Touch::Move(x, y), at)),
@@ -239,8 +245,10 @@ impl Inputs {
                 .supported_absolute_axes()
                 .is_some_and(|a| a.contains(AbsoluteAxisCode::ABS_MT_POSITION_X) && a.contains(AbsoluteAxisCode::ABS_MT_POSITION_Y));
             let keys = dev.supported_keys().is_some_and(|k| KEYS.iter().any(|c| k.contains(*c)));
-            eprintln!("input {}: {:?} direct={direct} multitouch={mt} keys={keys}", path.display(), dev.name().unwrap_or("?"));
-            if direct && mt && self.panel.is_none() {
+            let name = dev.name().unwrap_or("?");
+            let is_pen = name.contains("Pen");
+            eprintln!("input {}: {:?} direct={direct} multitouch={mt} keys={keys}", path.display(), name);
+            if direct && mt && !is_pen && self.panel.is_none() {
                 self.wakeful.add(dev.as_raw_fd())?;
                 self.panel = Some(Panel::new(path, dev)?);
                 for w in &self.touch_writes {
