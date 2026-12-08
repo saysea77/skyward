@@ -17,6 +17,7 @@ use tar::{Archive, Builder, EntryType, Header};
 
 /// How the archive's extended headers name what a tar header leaves out.
 const XATTR: &str = "SCHILY.xattr.";
+const XATTR_HEX: &str = "SKYWARD.xattr-hex.";
 const PROJECT: &str = "SKYWARD.project";
 const INHERITS: &str = "SKYWARD.project-inherit";
 const KEY_ROOT: &str = "SKYWARD.key-root";
@@ -473,6 +474,8 @@ fn records(entry: &mut tar::Entry<impl Read>) -> Result<Records> {
         let value = ext.value_bytes();
         if let Some(name) = key.strip_prefix(XATTR) {
             r.xattrs.push((name.to_string(), value.to_vec()));
+        } else if let Some(name) = key.strip_prefix(XATTR_HEX) {
+            r.xattrs.push((name.to_string(), hex_decode(value).with_context(|| format!("decode hex xattr {name}"))?));
         } else if key == PROJECT {
             r.project = Some(std::str::from_utf8(value)?.parse()?);
         } else if key == INHERITS {
@@ -525,6 +528,34 @@ fn times(path: &Path, (secs, nanos): (i64, u32)) -> Result<()> {
 fn cstr(path: &Path) -> Result<std::ffi::CString> {
     use std::os::unix::ffi::OsStrExt;
     std::ffi::CString::new(path.as_os_str().as_bytes()).with_context(|| format!("{} holds a NUL", path.display()))
+}
+
+#[cfg(target_os = "android")]
+fn hex_encode(bytes: &[u8]) -> Vec<u8> {
+    const LUT: &[u8; 16] = b"0123456789abcdef";
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(LUT[(b >> 4) as usize]);
+        out.push(LUT[(b & 0x0f) as usize]);
+    }
+    out
+}
+
+fn hex_decode(bytes: &[u8]) -> Result<Vec<u8>> {
+    ensure!(bytes.len() % 2 == 0, "odd-length hex xattr");
+    let nibble = |b: u8| -> Result<u8> {
+        match b {
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            b'A'..=b'F' => Ok(b - b'A' + 10),
+            _ => bail!("invalid hex byte {b:#x}"),
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        out.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
+    }
+    Ok(out)
 }
 
 fn major(rdev: u64) -> u32 {
@@ -586,7 +617,12 @@ fn beyond(path: &Path, meta: &fs::Metadata) -> Result<Vec<(String, Vec<u8>)>> {
             return Err(io::Error::last_os_error()).with_context(|| format!("read its attribute {name:?}"));
         }
         value.truncate(len as usize);
-        out.push((format!("{XATTR}{}", String::from_utf8_lossy(raw)), value));
+        let attr_name = String::from_utf8_lossy(raw);
+        if value.contains(&b'\n') {
+            out.push((format!("{XATTR_HEX}{attr_name}"), hex_encode(&value)));
+        } else {
+            out.push((format!("{XATTR}{attr_name}"), value));
+        }
     }
     if meta.is_file() || meta.is_dir() {
         let fsx = fs_attributes(path)?;
